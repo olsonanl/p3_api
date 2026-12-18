@@ -1,0 +1,117 @@
+# api-monitor: an LLM-written status log for the Data API
+
+`scripts/api-monitor.js` watches running Data API instances and writes a log for people
+to read: a status summary every 15 minutes, and a short account whenever an admission
+pool overloads and when it recovers. It's standalone: Node 18+ and no npm dependencies.
+
+```bash
+node scripts/api-monitor.js --config monitor.json            # run forever
+node scripts/api-monitor.js --config monitor.json --once     # one poll + summary, then exit
+node scripts/api-monitor.js --config monitor.json --no-llm   # template text only
+```
+
+Start from `scripts/api-monitor.sample.json`.
+
+## The code decides, the model only writes
+
+Every poll (default 60 s) reads each instance's `/stats` (sampled across pm2 workers,
+with the same code as `scripts/admission-ganglia.js`), `/health` and `/version`.
+**Detection is deterministic and lives in the script**, never in the model:
+
+| event | when | severity |
+|---|---|---|
+| `overload_start` | a pool has ≥ `rejectionsPerMin` 429s/min, **or** queue ≥ `depthFraction` of capacity, **or** every slot busy with a queue for `saturatedPolls` polls | warning |
+| `overload_end` | `clearPolls` consecutive polls with none of the above | info |
+| `instance_down` / `instance_up` | `/health` not 200, or `/stats` unreachable | critical / info |
+| `deploy` | `/version` commit or version changed | info |
+| `workers_restarted` | a complete new set of worker pids | warning |
+| `sockets_queued` | requests waiting for a Solr socket (admission pool larger than socket pool) | warning |
+
+The model is used for two things only: the periodic **status summary**, and a 2–4
+sentence **account of each overload** at start and end. **If the endpoint fails, a
+template line is written instead**, so an event is never lost because the model was down.
+Event narratives are rate-limited per instance and pool (`minEventGapMinutes`).
+
+## Output
+
+- **Human log**: `output.logFile` and stdout. Lines are tagged `[STATUS]`,
+  `[OVERLOAD START]`, `[OVERLOAD END]`, `[CRITICAL]`, `[WARNING]` or `[INFO]`.
+  Multi-line entries are indented. `tail -f` it.
+- **JSONL**: `output.jsonlFile`. One `type: "poll"` record per instance per poll, one
+  `type: "event"` record per event (`event` names the kind), plus `summary_input` (exactly
+  what the model was shown) and `summary`. **Email alerting will read this stream**:
+  filter `type == "event"` by `severity`.
+
+Sample:
+
+```
+2026-12-18T17:55:58Z [STATUS] Normal across all instances.
+    p3-api shows moderate heavy-pool usage at 7 of 9 slots, with no queueing, rejections, or active overload; all other instances quiet.
+    p3-api v2.0.0 3w | heavy 7/9 q 0/18 | interactive 6/60 q 0/60
+    ...
+```
+
+The last lines of every summary are the raw per-instance numbers, written by the script,
+so the model's prose can always be checked against them.
+
+## Access logs (optional, recommended)
+
+Give an instance an `accessLog` glob and, during an overload, the monitor reads the tail of
+those files (at most `logs.maxBytesPerFile` each) for the last `logs.windowMinutes`. It
+reports requests, statuses, admission rejections, Solr time p50/p90, the busiest client
+networks and the busiest request types. That's the breakdown that identified the
+crawlers on 2026-12-18. It needs the monitor to run on the API host.
+
+## What the model is sent
+
+Nothing that identifies a person. Client addresses are reduced to /16 (IPv4) or /32
+(IPv6) networks, and user names are never read. URLs are reduced to the path plus the
+first RQL operator (`/genome_feature/ eq(`), and numeric path segments become `<id>`.
+Tokens are never read from logs. `summary_input` in the JSONL is the exact payload.
+
+## LLM endpoint
+
+| key | meaning |
+|---|---|
+| `llm.style` | `anthropic` (POST `{baseUrl}/v1/messages`) or `openai` (POST `{baseUrl}/v1/chat/completions`) |
+| `llm.baseUrl`, `llm.model` | endpoint and model, e.g. the ALCF inference service |
+| `llm.apiKeyCommand` | argv array; prints a token on stdout. Run again every `tokenTtlSeconds` (600) and on a 401 |
+| `llm.apiKeyEnv` | alternatively, an env var holding the token |
+| `llm.thinking` | Anthropic style only, default `disabled` |
+| `llm.extraBody` | object merged into every request body |
+| `llm.maxTokens`, `llm.timeoutMs` | 4000, 90 s |
+
+The token is sent as both `Authorization: Bearer` and `x-api-key`.
+
+**Reasoning models need `thinking: "disabled"`.** `mistral-large-4-nvfp4` on ALCF otherwise
+spent a 2000-token budget entirely on thinking and returned no text
+(`stop_reason: max_tokens`). With thinking disabled it answers in about 1 s. Measured
+2026-12-18.
+
+**The model reads field names literally.** An early version sent `queue: 18` meaning
+capacity, and the model reported "full queues" on an idle pool. The payload now says
+`queueCapacity`/`queued` and `totalSlots`/`slotsInUse`, and the system prompt spells out
+which are limits and which are load. Keep that distinction in any field you add.
+
+## Running it on elm
+
+Run it on the API host, against the local ports. Through the public URLs, nginx pools
+connections, so `/stats` sampling may not reach every worker, and the access logs aren't
+readable. Under pm2:
+
+```bash
+pm2 start scripts/api-monitor.js --name api-monitor -- --config /disks/p3/api-monitor.json
+```
+
+It is read-only: GETs to `/health`, `/version` and `/stats` (outside admission control,
+so it cannot perturb what it measures), plus reads of the log tails.
+`alcf-tokens` (or whatever `apiKeyCommand` names) must be installed and authenticated on
+that host.
+
+## Not yet
+
+- Email alerts on `critical` events (the JSONL already carries `severity`).
+- Solr-side health (node load, query latency from Solr's own metrics).
+- A canary query per instance, to catch "up but slow" without any admission pressure.
+
+Tests: `tests/test-util/test.apiMonitor.spec.js` (offline; stub API server and stub LLM).

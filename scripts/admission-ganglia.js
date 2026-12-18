@@ -253,4 +253,4 @@ if (require.main === module) {
   })
 }
 
-module.exports = { computeMetrics, parseArgs }
+module.exports = { computeMetrics, parseArgs, fetchStats, sampleWorkers, POOLS }

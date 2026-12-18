@@ -1,0 +1,31 @@
+{
+  "pollSeconds": 60,
+  "summaryMinutes": 15,
+  "samples": 15,
+  "instances": [
+    { "name": "p3-api", "url": "http://127.0.0.1:3001", "accessLog": "/disks/p3/logs/p3-api.out-*.log" },
+    { "name": "p3-api-web", "url": "http://127.0.0.1:3003", "accessLog": "/disks/p3/logs/p3-api-web.out-*.log" },
+    { "name": "p3-api-internal", "url": "http://127.0.0.1:3005", "accessLog": "/disks/p3/logs/p3-api-internal.out-*.log" },
+    { "name": "alpha", "url": "http://127.0.0.1:13001" }
+  ],
+  "thresholds": {
+    "rejectionsPerMin": 1,
+    "depthFraction": 0.8,
+    "saturatedPolls": 3,
+    "clearPolls": 3
+  },
+  "llm": {
+    "enabled": true,
+    "style": "anthropic",
+    "baseUrl": "https://inference-api.alcf.anl.gov/resource_server/minerva/api",
+    "model": "mistral-large-4-nvfp4",
+    "apiKeyCommand": ["/path/to/alcf-tokens", "get-token", "inference"],
+    "thinking": "disabled",
+    "minEventGapMinutes": 10
+  },
+  "output": {
+    "logFile": "/disks/p3/logs/api-monitor.log",
+    "jsonlFile": "/disks/p3/logs/api-monitor.jsonl",
+    "stdout": true
+  }
+}
