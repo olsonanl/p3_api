@@ -35,6 +35,7 @@ const http = require('http')
 const https = require('https')
 const path = require('path')
 const { execFile } = require('child_process')
+const net = require('net')
 const { computeMetrics, sampleWorkers, POOLS } = require('./admission-ganglia')
 
 const USER_AGENT = 'bvbrc-api-monitor/1'
@@ -75,6 +76,15 @@ const DEFAULTS = {
     windowMinutes: 10, //       overload start: the event window is the last N minutes
     baselineMinutes: 60, //     compared against the N minutes before the event window
     maxEventMinutes: 60 //      overload end: event window is since..until, capped
+  },
+  whois: {
+    enabled: true, //           look up who holds and who routes the notable networks in an overload
+    rdapUrl: 'https://rdap.org/ip/', // RDAP bootstrap; redirects to the right registry
+    cymru: true, //             AS number and name from whois.cymru.com:43
+    cacheFile: null, //         JSON cache on disk (survives restarts); in memory only if null
+    ttlDays: 30,
+    timeoutMs: 20000,
+    maxLookupsPerEvent: 8
   },
   output: {
     logFile: null,
@@ -285,6 +295,18 @@ function networkOf (addr) {
   return o.length === 4 ? `${o[0]}.${o[1]}.0.0/16` : 'unknown'
 }
 
+/** /24 (IPv4) or /48 (IPv6) containing an address; null for loopback/unparseable. */
+function subnetOf (addr) {
+  const a = String(addr || '').split(',')[0].trim().replace(/^::ffff:/, '')
+  if (a === '127.0.0.1' || a === '::1') return null
+  if (a.includes(':')) {
+    const g = a.split('::')[0].split(':').filter(Boolean)
+    return g.length >= 3 ? g.slice(0, 3).join(':') + '::/48' : null
+  }
+  const o = a.split('.')
+  return o.length === 4 ? `${o[0]}.${o[1]}.${o[2]}.0/24` : null
+}
+
 /** Path plus the first RQL operator: '/genome_feature/ eq('. No values, no tokens. */
 function requestShape (url) {
   const [p, q] = String(url).split('?')
@@ -358,9 +380,11 @@ function summariseWindow (recs, fromMs, toMs) {
   const ok = req.filter((r) => r.status === '200' && r.q !== null)
   const nets = {}
   for (const r of req) {
-    const n = nets[r.net] || (nets[r.net] = { count: 0, addrs: new Set(), shapes: {} })
+    const n = nets[r.net] || (nets[r.net] = { count: 0, addrs: new Set(), shapes: {}, subnets: {} })
     n.count++
     n.addrs.add(r.addr)
+    const sub = subnetOf(r.addr)
+    if (sub) n.subnets[sub] = (n.subnets[sub] || 0) + 1
     n.shapes[r.shape] = (n.shapes[r.shape] || 0) + 1
   }
   const shapes = {}
@@ -413,6 +437,9 @@ function compareWindows (recs, ev, base) {
       baselineSharePct: share(b, n),
       distinctAddresses: x.addrs.size,
       reqPerAddress: round(x.count / x.addrs.size),
+      // The network's busiest /24 (IPv4) or /48 (IPv6): what the registry lookup uses. A /16
+      // can span several holders, and a subnet is never an individual client address.
+      busiestSubnet: Object.entries(x.subnets).sort((p, q) => q[1] - p[1]).map(([k]) => k)[0] || null,
       topRequestTypes: Object.entries(x.shapes).sort((p, q) => q[1] - p[1]).slice(0, 3).map(([k]) => k)
     }
   })
@@ -453,6 +480,127 @@ function readInstanceTexts (inst, maxBytes) {
     try { texts.push(readTail(f, maxBytes)) } catch (err) { /* unreadable: skip */ }
   }
   return texts
+}
+
+// ---------------------------------------------------------------- network ownership (RDAP + Cymru)
+
+const PRIVATE_V4 = [/^10\./, /^127\./, /^192\.168\./, /^172\.(1[6-9]|2\d|3[01])\./, /^169\.254\./]
+
+function httpsJson (url, timeoutMs, hops = 0) {
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, { headers: { accept: 'application/rdap+json, application/json', 'user-agent': USER_AGENT }, timeout: timeoutMs }, (res) => {
+      if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && hops < 4) {
+        res.resume()
+        return resolve(httpsJson(new URL(res.headers.location, url).href, timeoutMs, hops + 1))
+      }
+      const chunks = []
+      let size = 0
+      res.on('data', (c) => { size += c.length; if (size > 1 << 20) req.destroy(new Error('RDAP response too large')); else chunks.push(c) })
+      res.on('end', () => {
+        if (res.statusCode !== 200) return reject(new Error(`RDAP HTTP ${res.statusCode}`))
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch (err) { reject(new Error('RDAP returned non-JSON')) }
+      })
+    })
+    req.on('timeout', () => req.destroy(new Error('RDAP timed out')))
+    req.on('error', reject)
+  })
+}
+
+function cymruWhois (ip, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const sock = net.connect(43, 'whois.cymru.com')
+    let buf = ''
+    sock.setTimeout(timeoutMs, () => sock.destroy(new Error('cymru timed out')))
+    sock.on('connect', () => sock.write(` -v ${ip}\r\n`))
+    sock.on('data', (c) => { buf += c; if (buf.length > 65536) sock.destroy(new Error('cymru response too large')) })
+    sock.on('end', () => resolve(buf))
+    sock.on('error', reject)
+  })
+}
+
+/** Registrant and network name from an RDAP ip-network object. Pure. */
+function parseRdap (j) {
+  const fn = (e) => { const v = e.vcardArray && e.vcardArray[1] && e.vcardArray[1].find((x) => x[0] === 'fn'); return v ? v[3] : null }
+  const ents = j.entities || []
+  const holder = ents.find((e) => (e.roles || []).includes('registrant')) || ents.find((e) => (e.roles || []).includes('administrative')) || ents[0]
+  return {
+    registrant: holder ? fn(holder) : null,
+    netName: j.name || null,
+    range: j.startAddress && j.endAddress ? `${j.startAddress} - ${j.endAddress}` : null,
+    country: j.country || null
+  }
+}
+
+/** AS number, AS name and routed prefix from Cymru's verbose output. Pure. */
+function parseCymru (text) {
+  const line = String(text).split('\n').map((l) => l.trim()).filter((l) => /^\d+\s*\|/.test(l)).pop()
+  if (!line) return {}
+  const f = line.split('|').map((x) => x.trim())
+  return { asn: Number(f[0]) || null, routedPrefix: f[2] || null, asCountry: f[3] || null, asName: f[6] || null }
+}
+
+/**
+ * Network-ownership lookups with a cache. Looks up a SUBNET's base address (x.y.z.0), never a
+ * client address. Injected rdap/cymru functions keep it testable offline.
+ */
+function makeWhois (cfg, { rdap = (ip) => httpsJson(cfg.rdapUrl + ip, cfg.timeoutMs), cymru = (ip) => cymruWhois(ip, cfg.timeoutMs), now = () => Date.now() } = {}) {
+  let cache = {}
+  if (cfg.cacheFile) { try { cache = JSON.parse(fs.readFileSync(cfg.cacheFile, 'utf8')) } catch (err) { cache = {} } }
+  const save = () => {
+    if (!cfg.cacheFile) return
+    try { fs.writeFileSync(cfg.cacheFile, JSON.stringify(cache)) } catch (err) { /* cache is best effort */ }
+  }
+  async function lookup (subnet) {
+    const hit = cache[subnet]
+    if (hit && hit.expires > now()) return hit.owner
+    const ip = subnet.split('/')[0] //   the subnet's base address: x.y.z.0, or a:b:c::
+    const owner = {}
+    const errors = []
+    await Promise.all([
+      rdap(ip).then((j) => Object.assign(owner, parseRdap(j)), (err) => errors.push(err.message)),
+      cfg.cymru ? cymru(ip).then((t) => Object.assign(owner, parseCymru(t)), (err) => errors.push(err.message)) : null
+    ])
+    const ok = Object.values(owner).some((v) => v)
+    if (!ok) owner.error = errors.join('; ') || 'no data'
+    // Failures are retried after an hour; answers are kept for ttlDays.
+    cache[subnet] = { owner, expires: now() + (ok ? cfg.ttlDays * 86400000 : 3600000) }
+    save()
+    return owner
+  }
+  return { lookup }
+}
+
+/** Networks worth identifying: notable share, or sharp growth. Skips private/loopback. */
+function notableNetworks (evidence) {
+  const out = []
+  for (const c of Object.values(evidence.instances || {})) {
+    for (const n of c.networks || []) {
+      if (!n.busiestSubnet || n.network === 'loopback' || PRIVATE_V4.some((re) => re.test(n.busiestSubnet))) continue
+      const grew = n.eventReqPerMin >= 20 && (n.baselineReqPerMin === 0 || n.eventReqPerMin / n.baselineReqPerMin >= 3)
+      if (n.eventSharePct >= 5 || grew) out.push(n)
+    }
+  }
+  return out.sort((a, b) => b.eventReqPerMin - a.eventReqPerMin)
+}
+
+/** Attach `owner` to the notable networks in place. Never throws. */
+async function enrichOwners (evidence, whois, maxLookups) {
+  const seen = new Map()
+  for (const n of notableNetworks(evidence)) {
+    if (!seen.has(n.busiestSubnet)) {
+      if (seen.size >= maxLookups) continue
+      seen.set(n.busiestSubnet, whois.lookup(n.busiestSubnet).catch((err) => ({ error: err.message })))
+    }
+    n.owner = await seen.get(n.busiestSubnet)
+  }
+  return evidence
+}
+
+function ownerShort (o) {
+  if (!o || o.error) return ''
+  const as = o.asn ? `AS${o.asn} ${String(o.asName || '').split(' - ').pop().split(',')[0]}` : null
+  const reg = o.registrant || o.netName
+  return [reg, as].filter(Boolean).join(' via ')
 }
 
 // ---------------------------------------------------------------- LLM
@@ -549,6 +697,12 @@ every instance that has an access log:
   (how many different client addresses the network used) and reqPerAddress. Many addresses with
   few requests each, from one or a few networks, is the signature of a crawler rotating through
   an address pool.
+- networks[].owner, when present, is public registry data for the network's busiest /24:
+  registrant and netName (who holds the addresses, from RDAP) and asn/asName (whose network
+  announces them, from BGP). They can differ: addresses leased from a broker, or a company's
+  block hosted in a cloud. A residential ISP's network producing thousands of addresses with a
+  few requests each suggests a residential proxy service, but that is an inference: say
+  "possibly". Registry facts themselves may be stated plainly ("registered to X, announced by Y").
 - requestTypes: path plus first query operator, with rates in both windows.
 - solrLoadByInstance: which instance is putting the most concurrent load on Solr, now and before.
 How to reason with it:
@@ -618,9 +772,10 @@ function instanceLine (s) {
 // ---------------------------------------------------------------- monitor loop
 
 class Monitor {
-  constructor (cfg, { llm = null, writer, now = () => Date.now() } = {}) {
+  constructor (cfg, { llm = null, whois = null, writer, now = () => Date.now() } = {}) {
     this.cfg = cfg
     this.llm = llm
+    this.whois = whois
     this.w = writer
     this.now = now
     this.last = {} //        instance -> last poll
@@ -695,6 +850,7 @@ class Monitor {
       const base = { from: evFrom - L.baselineMinutes * 60000, to: evFrom }
       try {
         ev.evidence = buildEvidence(this.cfg.instances, win, base, L.maxBytesPerFile)
+        if (this.whois) await enrichOwners(ev.evidence, this.whois, this.cfg.whois.maxLookupsPerEvent)
       } catch (err) {
         ev.evidenceError = err.message
       }
@@ -798,7 +954,10 @@ function evidenceBrief (name, c, all) {
   const e = c.event
   const b = c.baseline
   const ms = (x) => x === null ? '-' : x + ' ms'
-  const nets = c.networks.slice(0, 3).map((n) => `${n.network} ${n.eventSharePct}% (was ${n.baselineSharePct}%, ${n.distinctAddresses} addrs)`).join(', ')
+  const nets = c.networks.slice(0, 3).map((n) => {
+    const who = ownerShort(n.owner)
+    return `${n.network} ${n.eventSharePct}% (was ${n.baselineSharePct}%, ${n.distinctAddresses} addrs${who ? '; ' + who : ''})`
+  }).join(', ')
   const lines = [
     `evidence ${name}: ${e.reqPerMin} req/min (baseline ${b.reqPerMin}); query p50 ${ms(e.queryMsP50)} (baseline ${ms(b.queryMsP50)}); 429s ${e.status429PerMin}/min`,
     `  top networks: ${nets || '-'}`
@@ -819,7 +978,8 @@ async function main () {
   const cfg = loadConfig(args.config)
   const writer = makeWriter(cfg.output)
   const llm = (cfg.llm.enabled && !args.noLlm) ? makeLlm(cfg.llm) : null
-  const mon = new Monitor(cfg, { llm, writer })
+  const whois = cfg.whois.enabled ? makeWhois(cfg.whois) : null
+  const mon = new Monitor(cfg, { llm, whois, writer })
   writer.human('START', `monitoring ${cfg.instances.map((i) => i.name).join(', ')} every ${cfg.pollSeconds}s; summaries every ${cfg.summaryMinutes} min; LLM ${llm ? cfg.llm.model : 'off'}`)
 
   if (args.once) {
@@ -876,6 +1036,12 @@ module.exports = {
   compareWindows,
   buildEvidence,
   evidenceBrief,
+  subnetOf,
+  parseRdap,
+  parseCymru,
+  makeWhois,
+  enrichOwners,
+  ownerShort,
   makeLlm,
   cleanModelText,
   SYSTEM_PROMPT,

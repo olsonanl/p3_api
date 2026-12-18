@@ -23,6 +23,12 @@
     "thinking": "disabled",
     "minEventGapMinutes": 10
   },
+  "whois": {
+    "enabled": true,
+    "cymru": true,
+    "cacheFile": "/disks/p3/logs/api-monitor-whois.json",
+    "maxLookupsPerEvent": 8
+  },
   "output": {
     "logFile": "/disks/p3/logs/api-monitor.log",
     "jsonlFile": "/disks/p3/logs/api-monitor.jsonl",

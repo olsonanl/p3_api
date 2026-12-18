@@ -192,6 +192,78 @@ describe('api-monitor: event-vs-baseline evidence', function () {
   })
 })
 
+describe('api-monitor: network ownership', function () {
+  // Shapes of real answers, 2026-12-18.
+  const RDAP_ANTHROPIC = { name: 'AP-2440', startAddress: '160.79.104.0', endAddress: '160.79.111.255', entities: [{ roles: ['registrant'], vcardArray: ['vcard', [['version', {}, 'text', '4.0'], ['fn', {}, 'text', 'Anthropic, PBC']]] }] }
+  const CYMRU_GCP = 'AS      | IP               | BGP Prefix          | CC | Registry | Allocated  | AS Name\n396982  | 160.79.106.0     | 160.79.106.0/24     | US | arin     | 2023-09-14 | GOOGLE-CLOUD-PLATFORM - Google LLC, US\n'
+
+  it('reduces an address to its /24 or /48, never the address', function () {
+    assert.equal(M.subnetOf('66.166.215.49'), '66.166.215.0/24')
+    assert.equal(M.subnetOf('::ffff:67.102.45.13'), '67.102.45.0/24')
+    assert.equal(M.subnetOf('2404:9dc0:cd01:12::3'), '2404:9dc0:cd01::/48')
+    assert.isNull(M.subnetOf('127.0.0.1'))
+  })
+
+  it('parses RDAP (who holds the block) and Cymru (who announces it)', function () {
+    assert.deepEqual(M.parseRdap(RDAP_ANTHROPIC), { registrant: 'Anthropic, PBC', netName: 'AP-2440', range: '160.79.104.0 - 160.79.111.255', country: null })
+    assert.deepEqual(M.parseCymru(CYMRU_GCP), { asn: 396982, routedPrefix: '160.79.106.0/24', asCountry: 'US', asName: 'GOOGLE-CLOUD-PLATFORM - Google LLC, US' })
+    assert.deepEqual(M.parseCymru('garbage'), {})
+  })
+
+  it('looks up the subnet base address, caches answers, and retries failures after an hour', async function () {
+    let t = 0
+    const calls = []
+    let fail = true
+    const wh = M.makeWhois({ ...M.DEFAULTS.whois }, {
+      rdap: async (ip) => { calls.push('rdap ' + ip); if (fail) throw new Error('down'); return RDAP_ANTHROPIC },
+      cymru: async (ip) => { calls.push('cymru ' + ip); if (fail) throw new Error('down'); return CYMRU_GCP },
+      now: () => t
+    })
+    const bad = await wh.lookup('160.79.106.0/24')
+    assert.include(bad.error, 'down')
+    assert.deepEqual(calls, ['rdap 160.79.106.0', 'cymru 160.79.106.0'])
+    await wh.lookup('160.79.106.0/24')
+    assert.lengthOf(calls, 2, 'a failure is cached for an hour')
+    fail = false
+    t += 3600001
+    const good = await wh.lookup('160.79.106.0/24')
+    assert.equal(good.registrant, 'Anthropic, PBC')
+    assert.equal(good.asn, 396982)
+    t += 20 * 86400000
+    await wh.lookup('160.79.106.0/24')
+    assert.lengthOf(calls, 4, 'an answer is cached for ttlDays')
+  })
+
+  it('persists the cache to disk', async function () {
+    const file = path.join(os.tmpdir(), `mon-whois-${process.pid}.json`)
+    const stub = { rdap: async () => RDAP_ANTHROPIC, cymru: async () => CYMRU_GCP }
+    await M.makeWhois({ ...M.DEFAULTS.whois, cacheFile: file }, stub).lookup('160.79.106.0/24')
+    let n = 0
+    const again = await M.makeWhois({ ...M.DEFAULTS.whois, cacheFile: file }, { rdap: async () => { n++ }, cymru: async () => { n++ } }).lookup('160.79.106.0/24')
+    fs.unlinkSync(file)
+    assert.equal(n, 0)
+    assert.equal(again.registrant, 'Anthropic, PBC')
+  })
+
+  it('identifies only notable public networks, within the lookup budget', async function () {
+    const ev = M.buildEvidence(instances, EV, BASE, 1e9, reader)
+    const looked = []
+    const wh = { lookup: async (sub) => { looked.push(sub); return { registrant: 'IPNetZone', netName: 'GTT-CUSTOMER', asn: 22773, asName: 'ASN-CXA-ALL-CCI-22773-RDC - Cox Communications, LLC, US' } } }
+    await M.enrichOwners(ev, wh, 8)
+    const crawler = ev.instances['p3-api-web'].networks[0]
+    assert.match(crawler.busiestSubnet, /^66\.166\.\d+\.0\/24$/)
+    assert.equal(crawler.owner.asn, 22773)
+    assert.notInclude(looked.join(' '), '10.', 'private networks are never sent out')
+    assert.sameMembers(looked.map((x) => x.split('.').slice(0, 2).join('.')), ['66.166', '160.79'])
+    const b = M.evidenceBrief('p3-api-web', ev.instances['p3-api-web'], ev)
+    assert.include(b, '66.166.0.0/16 91% (was 0%, 2000 addrs; IPNetZone via AS22773 Cox Communications)')
+    ev.instances['p3-api-web'].networks[0].owner = undefined
+    const lim = []
+    await M.enrichOwners(ev, { lookup: async (s) => { lim.push(s); return {} } }, 1)
+    assert.lengthOf(lim, 1, 'maxLookupsPerEvent is honoured')
+  })
+})
+
 describe('api-monitor: LLM client', function () {
   const cfg = (o) => ({ ...M.DEFAULTS.llm, baseUrl: 'https://llm.example/api/', model: 'm1', ...o })
   function stubFetch (responses) {

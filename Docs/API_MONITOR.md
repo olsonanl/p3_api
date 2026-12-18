@@ -102,10 +102,38 @@ Its **rate** quadrupled. Both are in the evidence for that reason.
 Reading the logs is synchronous and took about 4 s on elm for three instances. It happens only at
 overload start and end, and narratives are rate-limited.
 
+## Who owns the networks (`whois`)
+
+For the notable networks in an overload (at least 5% of traffic, or 3x growth), the monitor
+looks up the network's **busiest /24** (IPv6: /48), never a client address:
+
+- **RDAP** (`whois.rdapUrl`, default the `rdap.org` bootstrap, which redirects to the right
+  registry): the registrant, network name and allocated range. That's who *holds* the block.
+- **Team Cymru** (`whois.cymru`, `whois.cymru.com:43`): the AS number and name. That's whose
+  network *announces* the block, and what a Cloudflare ASN rule matches.
+
+Both matter because they differ. On 2026-12-18:
+
+| network | holder (RDAP) | announced by (BGP) |
+|---|---|---|
+| 66.166/16, 67.102/16, 66.167/16 (the website crawler) | IPNetZone (`GTT-CUSTOMER`, `BRIGHT-GTT`) | AS22773 Cox Communications |
+| 160.79.104.0/21 (`research-script` on p3-api) | Anthropic, PBC | AS396982 Google Cloud |
+| 140.221/16 | Argonne National Laboratory | AS683 Argonne |
+
+Answers are cached for `ttlDays` (30) in `whois.cacheFile`, and failures for an hour. At most
+`maxLookupsPerEvent` (8) new lookups happen per event. Private and loopback networks are never
+sent out. Lookups ran in 3.7 s for six networks, from elm and from off-site. Set
+`whois.enabled: false` to keep subnets off outside services entirely.
+
+The model may state registry facts plainly. Inferences such as "residential proxy" must be
+labelled "possibly". **Blocking an ASN like Cox's would also hit that ISP's real
+customers**: the registry data tells you where to look, not what to block.
+
 ## What the model is sent
 
 Nothing that identifies a person. Client addresses are reduced to /16 (IPv4) or /32
-(IPv6) networks, and user names are never read. URLs are reduced to the path plus the
+(IPv6) networks, plus each notable network's busiest /24 or /48 (the subnet looked up in the
+registries). User names are never read. URLs are reduced to the path plus the
 first RQL operator (`/genome_feature/ eq(`), and numeric path segments become `<id>`.
 Tokens are never read from logs. `summary_input` in the JSONL is the exact payload.
 
