@@ -54,13 +54,53 @@ Sample:
 The last lines of every summary are the raw per-instance numbers, written by the script,
 so the model's prose can always be checked against them.
 
-## Access logs (optional, recommended)
+## Evidence: event against baseline, across instances (optional, recommended)
 
-Give an instance an `accessLog` glob and, during an overload, the monitor reads the tail of
-those files (at most `logs.maxBytesPerFile` each) for the last `logs.windowMinutes`. It
-reports requests, statuses, admission rejections, Solr time p50/p90, the busiest client
-networks and the busiest request types. That's the breakdown that identified the
-crawlers on 2026-12-18. It needs the monitor to run on the API host.
+Give instances an `accessLog` glob and, at each overload start and end, the monitor reads
+the tail of **every** instance's logs (at most `logs.maxBytesPerFile` per file). It compares
+an **event window** with a **baseline window**, the `baselineMinutes` (60) before it:
+
+- **Event window at start:** the last `windowMinutes` (10).
+- **Event window at end:** the whole overload, capped at `maxEventMinutes` (60).
+
+Per instance, for both windows:
+
+| field | meaning |
+|---|---|
+| `reqPerMin`, `status429PerMin`, `admissionRejectedPerMin` | traffic and shedding |
+| `queryMsP50`/`P90` | time from admission until the response starts formatting, i.e. mostly Solr; excludes queue wait |
+| `solrConcurrency` | sum of query time per minute / 60 s: average queries in flight at Solr from this instance |
+| `networks[]` | busiest client networks plus any that grew 3x or more: rate and share in both windows, `distinctAddresses` (a count), `reqPerAddress`, top request types |
+| `requestTypes[]` | path plus first operator, rate in both windows |
+
+plus `solrLoadByInstance`, ranking instances by the Solr load they carry now and before.
+That's the comparison that diagnosed 2026-12-18 by hand:
+- **The crawler:** many addresses with few requests each, from three networks.
+- **Solr slowing:** query time up with traffic.
+- **Whose load:** which instance's traffic was loading Solr.
+
+The model is told to reason from the comparison. A network matters only if its rate or share
+rose. Rising query time without rising traffic points at another instance's Solr load.
+Anything needing outside knowledge (who owns a network) must be labelled "possibly" or "to
+check". A deterministic digest of the same evidence is printed under the model's text, so the
+prose can always be checked.
+
+**Measured against this morning's logs** (09:37–09:55 CST against the hour before; built on
+elm in 3.8 s, 6 KB, no addresses or user names), the model wrote, in 8.7 s:
+
+> The interactive pool on p3-api-web is saturated at 60/60 slots with 50/60 queued,
+> rejecting 2,955 requests per minute ... request volume rose from 744.6 to 3,101.6 req/min,
+> driven by three networks (66.166.0.0/16, 67.102.0.0/16, 66.167.0.0/16) whose rates roughly
+> quadrupled and which display crawler signatures of thousands of distinct addresses at about
+> 5 requests each, concentrated on /genome_feature/ queries; query time on the instance rose
+> from 438 ms to 3,088 ms p50. Solr concurrency from p3-api-web itself jumped from 11.4 to
+> 67.5, far exceeding p3-api's modest rise to 16 ...
+
+Note the crawler's **share** barely moved (37% to 41%; it was already there in the baseline).
+Its **rate** quadrupled. Both are in the evidence for that reason.
+
+Reading the logs is synchronous and took about 4 s on elm for three instances. It happens only at
+overload start and end, and narratives are rate-limited.
 
 ## What the model is sent
 
@@ -113,5 +153,7 @@ that host.
 - Email alerts on `critical` events (the JSONL already carries `severity`).
 - Solr-side health (node load, query latency from Solr's own metrics).
 - A canary query per instance, to catch "up but slow" without any admission pressure.
+- An investigation loop: read-only tools the model can call for follow-up questions (Option B
+  in the design discussion). Worth trying once the evidence above shows what matters.
 
 Tests: `tests/test-util/test.apiMonitor.spec.js` (offline; stub API server and stub LLM).

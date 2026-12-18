@@ -111,27 +111,84 @@ describe('api-monitor: access-log reduction never exposes a person', function ()
     assert.equal(M.requestShape('/genome_feature/undefined4259168'), '/genome_feature/<id>')
     assert.equal(M.requestShape('/genome/'), '/genome/')
   })
+})
 
-  const lines = [
-    '2026-12-18 09:40:00.000 -06:00: [2026-12-18T15:40:00.000Z] 66.166.1.2 GET /genome_feature/?eq(aa_sequence_md5,abc) 200 1500.0 [QUERY 1400] ms - 100 <unauth> rid=grape-1',
-    '[2026-12-18T15:40:01.000Z] 66.166.9.9 GET /genome_feature/?and(eq(a,b)) 429 1003.0 [-] ms - 50 <unauth> rid=grape-2',
-    '[2026-12-18T15:40:02.000Z] 140.221.3.4 POST /genome/ 200 300.0 [QUERY 200] ms - 10 someone@patricbrc.org rid=grape-3',
-    '[2026-12-18T15:40:03.000Z] [Admission] rejected category=interactive reason=wait_timeout pool=interactive waited=1000ms active=20/20 depth=5/20 rid=grape-2',
-    '[2026-12-18T15:30:00.000Z] 9.9.9.9 GET /genome/ 200 5.0 [QUERY 4] ms - 1 <unauth> rid=old'
-  ].join('\n')
+// Synthetic logs shaped like 2026-12-18: a crawler rotating through addresses in a few /16s
+// hits the website API, while one client on the public API loads Solr.
+const T0 = Date.parse('2026-12-18T15:00:00Z')
+const iso = (ms) => new Date(ms).toISOString()
+function line (ms, ip, url, status, total, q, user = '<unauth>') {
+  return `2026-12-18 09:00:00.000 -06:00: [${iso(ms)}] ${ip} GET ${url} ${status} ${total} [${q === null ? '-' : 'QUERY ' + q}] ms - 100 ${user} rid=grape-x`
+}
+function webLog () {
+  const out = []
+  for (let m = 0; m < 60; m++) { //  baseline hour: 20 req/min from ordinary networks, fast
+    for (let k = 0; k < 20; k++) out.push(line(T0 + m * 60000 + k * 1000, `10.${k}.1.1`, '/genome/?eq(genome_id,1.2)', 200, 300, 350, k === 0 ? 'someone@patricbrc.org' : '<unauth>'))
+  }
+  let n = 0
+  for (let m = 60; m < 70; m++) { //  event: 200 req/min from 66.166/16, each address used twice, slow
+    for (let k = 0; k < 20; k++) out.push(line(T0 + m * 60000 + k * 1000, `10.${k}.1.1`, '/genome/?eq(genome_id,1.2)', 200, 3000, 3000))
+    for (let k = 0; k < 200; k++) out.push(line(T0 + m * 60000 + k * 250, `66.166.${(n >> 8) & 255}.${n++ & 255}`, '/genome_feature/?eq(aa_sequence_md5,abc)', k % 2 ? 429 : 200, 3500, 3200))
+  }
+  out.push(`[${iso(T0 + 65 * 60000)}] [Admission] rejected category=interactive reason=wait_timeout pool=interactive waited=1000ms active=20/20 depth=20/20 rid=x`)
+  return out.join('\n')
+}
+function apiLog () {
+  const out = []
+  for (let m = 0; m < 70; m++) {
+    const heavy = m >= 60 //               the public-API client starts with the event
+    for (let k = 0; k < (heavy ? 300 : 30); k++) out.push(line(T0 + m * 60000 + k * 100, heavy ? '160.79.106.7' : '20.1.1.1', '/genome_feature/', 200, 900, 800))
+  }
+  return out.join('\n')
+}
+const EV = { from: T0 + 60 * 60000, to: T0 + 70 * 60000 }
+const BASE = { from: T0, to: T0 + 60 * 60000 }
+const instances = [{ name: 'p3-api-web', accessLog: 'web' }, { name: 'p3-api', accessLog: 'api' }, { name: 'alpha' }]
+const reader = (inst) => [inst.accessLog === 'web' ? webLog() : apiLog()]
 
-  it('aggregates the window: networks, shapes, statuses, rejections, Solr time', function () {
-    const a = M.analyzeLogText([lines], Date.parse('2026-12-18T15:35:00Z'), Date.parse('2026-12-18T15:45:00Z'))
-    assert.equal(a.requests, 3, 'the 15:30 line is outside the window')
-    assert.deepEqual(a.status, { 200: 2, 429: 1 })
-    assert.deepEqual(a.rejected, { 'interactive:wait_timeout': 1 })
-    assert.deepEqual(a.topNetworks[0], { key: '66.166.0.0/16', count: 2, pct: 67 })
-    assert.equal(a.distinctNetworks, 2)
-    assert.equal(a.solrMsP50, 1400)
-    const s = JSON.stringify(a)
-    assert.notInclude(s, 'someone@patricbrc.org')
-    assert.notInclude(s, '66.166.1.2')
-    assert.notInclude(s, 'aa_sequence_md5,abc')
+describe('api-monitor: event-vs-baseline evidence', function () {
+  const ev = M.buildEvidence(instances, EV, BASE, 1e9, reader)
+
+  it('compares the event window with the baseline on the overloaded instance', function () {
+    const w = ev.instances['p3-api-web']
+    assert.equal(w.baseline.reqPerMin, 20)
+    assert.equal(w.event.reqPerMin, 220)
+    assert.equal(w.baseline.queryMsP50, 350)
+    assert.isAtLeast(w.event.queryMsP50, 3000)
+    assert.equal(w.event.status429PerMin, 100)
+    assert.equal(w.event.admissionRejectedPerMin, 0.1)
+  })
+
+  it('names the new network with its share before and after, and counts its addresses', function () {
+    const crawler = ev.instances['p3-api-web'].networks[0]
+    assert.deepInclude(crawler, { network: '66.166.0.0/16', eventReqPerMin: 200, baselineReqPerMin: 0, eventSharePct: 91, baselineSharePct: 0, distinctAddresses: 2000, reqPerAddress: 1 })
+    assert.deepEqual(crawler.topRequestTypes, ['/genome_feature/ eq('])
+  })
+
+  it('shows which instance carries the Solr load, now and before', function () {
+    // The crawler's slow queries outweigh the public-API client here; both rose ~10x.
+    assert.deepEqual(ev.solrLoadByInstance.map((x) => x.instance), ['p3-api-web', 'p3-api'])
+    const api = ev.solrLoadByInstance[1]
+    assert.equal(api.baselineSolrConcurrency, 0.4)
+    assert.equal(api.eventSolrConcurrency, 4)
+    assert.notProperty(ev.instances, 'alpha', 'an instance without a log is skipped')
+  })
+
+  it('carries no address, user name or query value', function () {
+    const j = JSON.stringify(ev)
+    assert.notMatch(j, /\b\d+\.\d+\.\d+\.\d+\b(?!\/)/, 'no full IPv4 address (networks carry a /prefix)')
+    assert.notInclude(j, 'someone@patricbrc.org')
+    assert.notInclude(j, 'abc')
+    assert.notInclude(j, '_nets')
+  })
+
+  it('prints a deterministic digest', function () {
+    const b = M.evidenceBrief('p3-api-web', ev.instances['p3-api-web'], ev)
+    assert.include(b, 'evidence p3-api-web: 220 req/min (baseline 20)')
+    assert.include(b, 'query p50 3')
+    assert.include(b, '66.166.0.0/16 91% (was 0%, 2000 addrs)')
+    assert.include(b, 'query p50 3200 ms (baseline 350 ms); 429s 100/min')
+    assert.include(b, 'Solr queries in flight by instance: p3-api-web 6.3 (was 0.1), p3-api 4 (was 0.4)')
   })
 })
 
@@ -264,6 +321,31 @@ describe('api-monitor: end to end against a stub API', function () {
     assert.deepEqual(records.filter((r) => r.type === 'event').map((r) => r.event), ['overload_start', 'overload_end'])
     assert.isAtLeast(records.filter((r) => r.type === 'poll').length, 5)
     assert.notProperty(records.find((r) => r.type === 'poll'), '_workers', 'internal per-pid state stays out of the log')
+  })
+
+  it('reads the access log at overload start and gives the model the evidence', async function () {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mon-ev-'))
+    const file = path.join(dir, 'web.out-1.log')
+    fs.writeFileSync(file, webLog())
+    const prompts = []
+    const llm = { complete: async (sys, user) => { prompts.push(user); return 'Model account.' } }
+    const { mon, human } = makeMon(llm)
+    mon.cfg.instances[0].accessLog = path.join(dir, 'web.out-*.log')
+    let t = EV.to - 60000
+    mon.now = () => t
+    state.rejected = 0; state.active = 0; state.depth = 0
+    await mon.pollAll(); t += 60000
+    state.rejected = 40
+    await mon.pollAll()
+    await mon.drain()
+    fs.rmSync(dir, { recursive: true })
+    const start = human.find((h) => h.tag === 'OVERLOAD START')
+    assert.include(start.text, 'Model account.')
+    assert.include(start.text, 'evidence web: 220 req/min (baseline 20)', 'the digest follows the prose so it can be checked')
+    const evPrompt = prompts.find((p) => p.includes('"phase":"start"'))
+    assert.include(evPrompt, '"solrLoadByInstance"')
+    assert.include(evPrompt, '"network":"66.166.0.0/16"')
+    assert.notInclude(evPrompt, 'someone@patricbrc.org')
   })
 
   it('falls back to template text when the LLM fails, and still logs the event', async function () {

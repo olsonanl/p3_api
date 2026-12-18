@@ -72,7 +72,9 @@ const DEFAULTS = {
   },
   logs: {
     maxBytesPerFile: 64 * 1024 * 1024,
-    windowMinutes: 10
+    windowMinutes: 10, //       overload start: the event window is the last N minutes
+    baselineMinutes: 60, //     compared against the N minutes before the event window
+    maxEventMinutes: 60 //      overload end: event window is since..until, capped
   },
   output: {
     logFile: null,
@@ -314,57 +316,143 @@ function expandGlob (pattern) {
   }
 }
 
-/** Aggregate access-log lines in [fromMs, toMs). Pure over the text. */
-function analyzeLogText (texts, fromMs, toMs) {
-  const r = { requests: 0, status: {}, rejected: {}, networks: {}, shapes: {}, solrMs: [] }
+// ---------------------------------------------------------------- evidence (event vs baseline, all instances)
+
+/**
+ * Parse access-log text into compact records within [fromMs, toMs). Addresses are kept only
+ * to count distinct clients per network; they never leave summariseWindow.
+ */
+function parseLogRecords (texts, fromMs, toMs) {
+  const recs = []
   for (const text of texts) {
     for (const line of text.split('\n')) {
-      const j = line.indexOf('[20')
-      if (j < 0) continue
+      if (line.indexOf('[20') < 0) continue
       const rj = REJECT_RE.exec(line)
       if (rj) {
         const t = Date.parse(rj[1])
-        if (t >= fromMs && t < toMs) r.rejected[`${rj[2]}:${rj[3]}`] = (r.rejected[`${rj[2]}:${rj[3]}`] || 0) + 1
+        if (t >= fromMs && t < toMs) recs.push({ t, rejected: `${rj[2]}:${rj[3]}` })
         continue
       }
       const m = ACCESS_RE.exec(line)
       if (!m) continue
       const t = Date.parse(m[1])
       if (!(t >= fromMs && t < toMs)) continue
-      r.requests++
-      r.status[m[5]] = (r.status[m[5]] || 0) + 1
-      const net = networkOf(m[2])
-      r.networks[net] = (r.networks[net] || 0) + 1
-      const shape = requestShape(m[4])
-      r.shapes[shape] = (r.shapes[shape] || 0) + 1
-      if (m[5] === '200' && m[7] && /^\d/.test(m[7])) r.solrMs.push(Number(m[7]))
+      const q = m[7] && /^\d/.test(m[7]) ? Number(m[7]) : null
+      recs.push({ t, addr: m[2], net: networkOf(m[2]), status: m[5], ms: Number(m[6]), q, shape: requestShape(m[4]) })
     }
   }
-  const top = (o, n) => Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, n)
-    .map(([k, c]) => ({ key: k, count: c, pct: r.requests ? Math.round(100 * c / r.requests) : 0 }))
-  const q = r.solrMs.sort((a, b) => a - b)
-  const distinctNets = Object.keys(r.networks).length
+  return recs
+}
+
+function pct (xs, p) {
+  if (!xs.length) return null
+  const s = xs.slice().sort((a, b) => a - b)
+  return Math.round(s[Math.min(s.length - 1, Math.floor(s.length * p))])
+}
+
+/** Aggregate records in [fromMs, toMs) into per-minute rates. Pure. */
+function summariseWindow (recs, fromMs, toMs) {
+  const minutes = Math.max(1 / 60, (toMs - fromMs) / 60000)
+  const w = recs.filter((r) => r.t >= fromMs && r.t < toMs)
+  const req = w.filter((r) => r.status)
+  const ok = req.filter((r) => r.status === '200' && r.q !== null)
+  const nets = {}
+  for (const r of req) {
+    const n = nets[r.net] || (nets[r.net] = { count: 0, addrs: new Set(), shapes: {} })
+    n.count++
+    n.addrs.add(r.addr)
+    n.shapes[r.shape] = (n.shapes[r.shape] || 0) + 1
+  }
+  const shapes = {}
+  for (const r of req) shapes[r.shape] = (shapes[r.shape] || 0) + 1
+  const rejected = w.filter((r) => r.rejected).length
   return {
-    minutes: round((toMs - fromMs) / 60000),
-    requests: r.requests,
-    status: r.status,
-    rejected: r.rejected,
-    distinctNetworks: distinctNets,
-    topNetworks: top(r.networks, 6),
-    topRequestTypes: top(r.shapes, 8),
-    solrMsP50: q.length ? q[Math.floor(q.length / 2)] : null,
-    solrMsP90: q.length ? q[Math.floor(q.length * 0.9)] : null
+    minutes: round(minutes),
+    reqPerMin: round(req.length / minutes),
+    status429PerMin: round(req.filter((r) => r.status === '429').length / minutes),
+    status5xxPerMin: round(req.filter((r) => r.status[0] === '5').length / minutes),
+    admissionRejectedPerMin: round(rejected / minutes),
+    queryMsP50: pct(ok.map((r) => r.q), 0.5),
+    queryMsP90: pct(ok.map((r) => r.q), 0.9),
+    // Sum of query time per minute / 60 s = average number of queries in flight at Solr.
+    solrConcurrency: round(ok.reduce((a, r) => a + r.q, 0) / 60000 / minutes),
+    distinctNetworks: Object.keys(nets).length,
+    _nets: nets,
+    _shapes: shapes,
+    _total: req.length
   }
 }
 
-function analyzeAccessLogs (globs, fromMs, toMs, maxBytes) {
-  const files = [].concat(globs || []).flatMap(expandGlob)
-  if (files.length === 0) return null
+const stripPrivate = ({ _nets, _shapes, _total, ...rest }) => rest
+
+/**
+ * Compare an event window with a baseline window for one instance's records. Pure.
+ * Networks: the busiest in the event window plus any that grew sharply, each with its
+ * share in both windows, how many distinct client addresses it used (a count, never the
+ * addresses) and its top request types.
+ */
+function compareWindows (recs, ev, base) {
+  const e = summariseWindow(recs, ev.from, ev.to)
+  const b = summariseWindow(recs, base.from, base.to)
+  const rate = (s, n) => s._nets[n] ? round(s._nets[n].count / s.minutes) : 0
+  const share = (s, n) => s._total && s._nets[n] ? Math.round(100 * s._nets[n].count / s._total) : 0
+  const names = Object.keys(e._nets).sort((x, y) => e._nets[y].count - e._nets[x].count)
+  const pick = new Set(names.slice(0, 6))
+  for (const n of names) {
+    if (pick.size >= 10) break
+    const br = rate(b, n)
+    if (rate(e, n) >= 20 && (br === 0 || rate(e, n) / br >= 3)) pick.add(n)
+  }
+  const networks = [...pick].map((n) => {
+    const x = e._nets[n]
+    return {
+      network: n,
+      eventReqPerMin: rate(e, n),
+      baselineReqPerMin: rate(b, n),
+      eventSharePct: share(e, n),
+      baselineSharePct: share(b, n),
+      distinctAddresses: x.addrs.size,
+      reqPerAddress: round(x.count / x.addrs.size),
+      topRequestTypes: Object.entries(x.shapes).sort((p, q) => q[1] - p[1]).slice(0, 3).map(([k]) => k)
+    }
+  })
+  const requestTypes = Object.entries(e._shapes).sort((p, q) => q[1] - p[1]).slice(0, 6).map(([k, c]) => ({
+    type: k,
+    eventReqPerMin: round(c / e.minutes),
+    baselineReqPerMin: round((b._shapes[k] || 0) / b.minutes)
+  }))
+  return { event: stripPrivate(e), baseline: stripPrivate(b), networks, requestTypes }
+}
+
+/**
+ * Evidence for one overload event across every instance that has an access log: the event
+ * window against a baseline, per instance, plus which instance carries the Solr load.
+ */
+function buildEvidence (instances, ev, base, maxBytes, readTexts = readInstanceTexts) {
+  const out = {
+    eventWindow: { from: new Date(ev.from).toISOString(), to: new Date(ev.to).toISOString() },
+    baselineWindow: { from: new Date(base.from).toISOString(), to: new Date(base.to).toISOString() },
+    instances: {}
+  }
+  for (const inst of instances) {
+    if (!inst.accessLog) continue
+    const texts = readTexts(inst, maxBytes)
+    if (!texts.length) continue
+    const recs = parseLogRecords(texts, Math.min(base.from, ev.from), Math.max(base.to, ev.to))
+    out.instances[inst.name] = compareWindows(recs, ev, base)
+  }
+  out.solrLoadByInstance = Object.entries(out.instances)
+    .map(([name, c]) => ({ instance: name, eventSolrConcurrency: c.event.solrConcurrency, baselineSolrConcurrency: c.baseline.solrConcurrency }))
+    .sort((x, y) => y.eventSolrConcurrency - x.eventSolrConcurrency)
+  return out
+}
+
+function readInstanceTexts (inst, maxBytes) {
   const texts = []
-  for (const f of files) {
+  for (const f of [].concat(inst.accessLog).flatMap(expandGlob)) {
     try { texts.push(readTail(f, maxBytes)) } catch (err) { /* unreadable: skip */ }
   }
-  return analyzeLogText(texts, fromMs, toMs)
+  return texts
 }
 
 // ---------------------------------------------------------------- LLM
@@ -452,9 +540,28 @@ Facts about the system:
   when Solr is the bottleneck.
 - Instances: p3-api (public API), p3-api-web (the website's API), p3-api-internal (backend services),
   alpha (test). Names in the data are what to call them.
+Evidence, when present, compares an event window with a baseline window (the hour before) for
+every instance that has an access log:
+- event / baseline: reqPerMin, status429PerMin, queryMsP50/P90 (time from admission until the
+  response is formatted: mostly Solr, excludes queue wait), solrConcurrency (average queries in
+  flight at Solr from that instance), distinctNetworks.
+- networks: client networks (/16) with request rate and share in both windows, distinctAddresses
+  (how many different client addresses the network used) and reqPerAddress. Many addresses with
+  few requests each, from one or a few networks, is the signature of a crawler rotating through
+  an address pool.
+- requestTypes: path plus first query operator, with rates in both windows.
+- solrLoadByInstance: which instance is putting the most concurrent load on Solr, now and before.
+How to reason with it:
+- Compare event with baseline before concluding anything. A network is a cause only if its rate
+  or share rose; a large steady share is background.
+- If queryMs rose sharply on the overloaded instance but its own request rate did not rise much,
+  Solr slowed down: look at solrLoadByInstance for another instance whose load rose.
+- Shared Solr means one instance's load can overload another instance's pools.
 Rules: plain text, no markdown headings, no bullet lists longer than five items. Lead with the
-conclusion. Use the numbers you are given; never invent numbers, networks or causes. If the data
-does not show a cause, say it is not visible in the data. Be brief.`
+conclusion. Use only the numbers you are given; never invent numbers, networks or causes. State
+what the data shows as fact. Anything that needs knowledge outside the data (who owns a network,
+what a client is) must be labelled "possibly" or "to check". If the data does not show a cause,
+say so. Be brief.`
 
 function summaryPrompt (snapshot) {
   return `Write a status summary for the last ${snapshot.windowMinutes} minutes in at most 6 short lines.
@@ -467,10 +574,11 @@ ${JSON.stringify(snapshot)}`
 }
 
 function eventPrompt (ev) {
-  return `An admission overload ${ev.phase === 'start' ? 'has started' : 'has ended'}. Write 2 to 4 sentences:
-what is saturated, how badly (rejections, queue, wait), and what the access-log breakdown shows about
-who or what is driving it, if it is available. ${ev.phase === 'end' ? 'Include the duration and total rejections.' : ''}
-If a few networks dominate the traffic, say so with their share.
+  return `An admission overload ${ev.phase === 'start' ? 'has started' : 'has ended'}. Write 3 to 5 sentences:
+1. What is saturated and how badly (rejections, queue, wait).${ev.phase === 'end' ? ' Include the duration and approximate total rejected.' : ''}
+2. The most likely driver, from comparing the event window with the baseline: which networks or
+   request types rose, whether Solr query time rose, and whether another instance's Solr load rose.
+3. If the evidence is missing or inconclusive, say what is not visible instead of guessing.
 
 Data (JSON):
 ${JSON.stringify(ev)}`
@@ -580,21 +688,30 @@ class Monitor {
       peak: { queued: state.peak.depth, slotsInUse: state.peak.active, rejectedPerMin: state.peak.rejectedPerMin, meanQueueWaitMs: state.peak.meanWaitMs },
       approxRejected: Math.round(state.rejected || 0)
     }
-    if (inst.accessLog) {
-      const from = phase === 'end' ? Math.max(Date.parse(state.since), at - 60 * 60000) : at - this.cfg.logs.windowMinutes * 60000
-      ev.accessLog = analyzeAccessLogs(inst.accessLog, from, at, this.cfg.logs.maxBytesPerFile)
+    if (this.cfg.instances.some((i) => i.accessLog)) {
+      const L = this.cfg.logs
+      const evFrom = phase === 'end' ? Math.max(Date.parse(state.since), at - L.maxEventMinutes * 60000) : at - L.windowMinutes * 60000
+      const win = { from: evFrom, to: at }
+      const base = { from: evFrom - L.baselineMinutes * 60000, to: evFrom }
+      try {
+        ev.evidence = buildEvidence(this.cfg.instances, win, base, L.maxBytesPerFile)
+      } catch (err) {
+        ev.evidenceError = err.message
+      }
     }
     this.events.push(ev)
     this.w.record({ ...ev, type: 'event', event: ev.type })
     const head = phase === 'start'
       ? `${inst.name} ${pool} pool overloaded: ${(state.reasons || []).join('; ')}`
       : `${inst.name} ${pool} pool recovered after ${ev.durationMinutes} min; peak queue ${state.peak.depth}, peak ${state.peak.rejectedPerMin} rejections/min, ~${ev.approxRejected} rejected`
-    let text = head + (ev.accessLog ? '\n' + logBrief(ev.accessLog) : '')
+    const focus = ev.evidence && ev.evidence.instances[inst.name]
+    const brief = focus ? '\n' + evidenceBrief(inst.name, focus, ev.evidence) : ''
+    let text = head + brief
     const key = `${inst.name}:${pool}`
     const gapOk = !this.lastNarrative[key] || at - this.lastNarrative[key] >= this.cfg.llm.minEventGapMinutes * 60000
     if (this.llm && gapOk) {
       try {
-        text = head + '\n' + await this.llm.complete(SYSTEM_PROMPT, eventPrompt(ev))
+        text = head + '\n' + await this.llm.complete(SYSTEM_PROMPT, eventPrompt(ev)) + brief
         this.lastNarrative[key] = at
       } catch (err) {
         text += `\n(LLM unavailable: ${err.message.slice(0, 120)})`
@@ -630,7 +747,7 @@ class Monitor {
       at: new Date(at).toISOString(),
       windowMinutes: this.cfg.summaryMinutes,
       instances: inst,
-      events: this.events.map(({ accessLog, ...e }) => e)
+      events: this.events.map(({ evidence, ...e }) => e)
     }
   }
 
@@ -676,11 +793,19 @@ function describePool (p) {
   }
 }
 
-function logBrief (a) {
-  if (!a || !a.requests) return 'access log: no requests in window'
-  const nets = a.topNetworks.slice(0, 3).map((n) => `${n.key} ${n.pct}%`).join(', ')
-  const rej = Object.values(a.rejected).reduce((x, y) => x + y, 0)
-  return `access log, ${a.minutes} min: ${a.requests} requests from ${a.distinctNetworks} networks (top: ${nets}); ${rej} rejected; Solr p50 ${a.solrMsP50 === null ? '-' : a.solrMsP50 + ' ms'}`
+/** Deterministic evidence digest, printed under every overload entry so the prose can be checked. */
+function evidenceBrief (name, c, all) {
+  const e = c.event
+  const b = c.baseline
+  const ms = (x) => x === null ? '-' : x + ' ms'
+  const nets = c.networks.slice(0, 3).map((n) => `${n.network} ${n.eventSharePct}% (was ${n.baselineSharePct}%, ${n.distinctAddresses} addrs)`).join(', ')
+  const lines = [
+    `evidence ${name}: ${e.reqPerMin} req/min (baseline ${b.reqPerMin}); query p50 ${ms(e.queryMsP50)} (baseline ${ms(b.queryMsP50)}); 429s ${e.status429PerMin}/min`,
+    `  top networks: ${nets || '-'}`
+  ]
+  const solr = (all.solrLoadByInstance || []).map((x) => `${x.instance} ${x.eventSolrConcurrency} (was ${x.baselineSolrConcurrency})`).join(', ')
+  if (solr) lines.push(`  Solr queries in flight by instance: ${solr}`)
+  return lines.join('\n')
 }
 
 // ---------------------------------------------------------------- main
@@ -746,9 +871,14 @@ module.exports = {
   instanceEvents,
   networkOf,
   requestShape,
-  analyzeLogText,
+  parseLogRecords,
+  summariseWindow,
+  compareWindows,
+  buildEvidence,
+  evidenceBrief,
   makeLlm,
   cleanModelText,
+  SYSTEM_PROMPT,
   summaryPrompt,
   eventPrompt,
   Monitor,
