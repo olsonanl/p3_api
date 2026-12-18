@@ -161,6 +161,7 @@ async function pollInstance (inst, previous, samples, now = Date.now()) {
     out.pools = summarisePools(workers, out.metrics)
     out.workers = Object.keys(workers).length
     out.pids = Object.keys(workers).sort()
+    out.uptimes = Object.fromEntries(Object.entries(workers).map(([pid, w]) => [pid, w.uptime_s]))
     out.ok = out.health && out.health.status === 200
   } catch (err) {
     out.statsError = err.message
@@ -241,7 +242,7 @@ function updateOverload (state, p, t, at, pollMinutes = 1) {
 }
 
 /** Instance-level changes between two polls: down/up, restart, deploy, socket queue. */
-function instanceEvents (prev, cur) {
+function instanceEvents (prev, cur, pollSeconds = 60) {
   const ev = []
   const wasUp = prev ? prev.ok : true
   if (wasUp && !cur.ok) ev.push({ type: 'instance_down', severity: 'critical', detail: cur.statsError || (cur.health && (cur.health.error || `health HTTP ${cur.health.status}`)) })
@@ -253,11 +254,13 @@ function instanceEvents (prev, cur) {
     // started_at is per worker and differs between them; restarts are detected by pid below.
   }
   if (prev && prev.pids && cur.pids && cur.ok) {
-    const gone = prev.pids.filter((p) => !cur.pids.includes(p))
-    const fresh = cur.pids.filter((p) => !prev.pids.includes(p))
-    // Sampling can miss a worker; only report when the new set is complete and differs.
-    if (fresh.length > 0 && gone.length > 0 && cur.pids.length >= prev.pids.length) {
-      ev.push({ type: 'workers_restarted', severity: 'warning', detail: `${fresh.length} new worker pid(s)` })
+    // A pid unseen last poll is not proof of a restart: sampling can miss a worker one poll
+    // and reach it the next. Only a worker that has itself been up for less than two poll
+    // intervals is new.
+    const fresh = cur.pids.filter((p) => !prev.pids.includes(p) &&
+      cur.uptimes && typeof cur.uptimes[p] === 'number' && cur.uptimes[p] < 2 * pollSeconds)
+    if (fresh.length > 0) {
+      ev.push({ type: 'workers_restarted', severity: 'warning', detail: `${fresh.length} worker(s) started in the last ${2 * pollSeconds}s` })
     }
   }
   if (cur.metrics && cur.metrics.sockets_queued > 0 && !(prev && prev.metrics && prev.metrics.sockets_queued > 0)) {
@@ -542,7 +545,7 @@ class Monitor {
     const keep = Math.ceil(this.cfg.historyMinutes * 60 / this.cfg.pollSeconds)
     if (h.length > keep) h.splice(0, h.length - keep)
 
-    for (const e of instanceEvents(prev, cur)) this.emit({ ...e, instance: inst.name, at: cur.at })
+    for (const e of instanceEvents(prev, cur, this.cfg.pollSeconds)) this.emit({ ...e, instance: inst.name, at: cur.at })
 
     if (cur.ok && cur.pools) {
       for (const pool of POOLS) {

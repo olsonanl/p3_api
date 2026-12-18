@@ -74,9 +74,16 @@ describe('api-monitor: instance events', function () {
     assert.include(e[0].detail, 'v2.0.0@aaaa -> v2.0.1@bbbb')
   })
 
-  it('reports restarted workers only when the new pid set is complete', function () {
-    assert.equal(M.instanceEvents(up(), up({ pids: ['4', '5', '6'] }))[0].type, 'workers_restarted')
-    assert.lengthOf(M.instanceEvents(up(), up({ pids: ['1', '4'] })), 0, 'a partial sample is not a restart')
+  it('reports a restart only for a worker that is itself newly started', function () {
+    const e = M.instanceEvents(up(), up({ pids: ['1', '2', '4'], uptimes: { 1: 5000, 2: 5000, 4: 30 } }), 60)
+    assert.equal(e[0].type, 'workers_restarted')
+    assert.include(e[0].detail, '1 worker(s)')
+  })
+
+  it('a worker missed by last poll\'s sampling is not a restart', function () {
+    // Seen 2 of 3 workers last poll, all 3 now: the third has been up for hours.
+    const prev = up({ pids: ['1', '2'] })
+    assert.lengthOf(M.instanceEvents(prev, up({ uptimes: { 1: 9000, 2: 9000, 3: 9000 } }), 60), 0)
   })
 
   it('reports a socket queue once, not every poll', function () {
