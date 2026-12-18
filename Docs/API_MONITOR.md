@@ -102,6 +102,43 @@ Its **rate** quadrupled. Both are in the evidence for that reason.
 Reading the logs is synchronous and took about 4 s on elm for three instances. It happens only at
 overload start and end, and narratives are rate-limited.
 
+## Bursts shorter than a minute
+
+**The pool gauges are single readings taken once a minute, summed across workers, while
+rejections count the whole minute.** A burst that fills a worker and drains within seconds
+therefore shows up as rejections next to an apparently idle pool. On 2026-12-18 at 19:45
+the poll read `interactive 0/60 q 0/60 rej 39/min`, and the first version of the monitor told
+the model nothing about this, so its account said the pool was idle and averaged the
+culprit to "28 requests per minute".
+
+The evidence now carries the sub-minute structure from the logs (`event.burst`):
+
+| field | meaning |
+|---|---|
+| `peakSecond` | busiest single second: requests, top network and request type, statuses |
+| `rejectionBursts[]` | seconds with the most admission rejections: reasons, how many workers were rejecting, how many were **completely full** (from the `active=x/x depth=y/y` in each rejection line) |
+| `rejectionsInTop3SecondsPct` | near 100 = bursts, low = sustained shedding |
+| `networks[].peakRequestsInOneSecond` | bursty clients, which a per-minute average hides |
+
+The prompt says gauges are snapshots, that pools are per worker, and to describe a burst as
+a burst. Requests for `/stats`, `/health` and `/version` (monitoring itself) are left out of
+the evidence; before that they were 28% of p3-api-web's logged traffic.
+
+Rebuilt from the real logs for that 19:45 event, the model wrote:
+
+> ... a peak second at 19:45:27Z where 278 requests from a single network filled all slots and
+> queues on two workers (active 20/20, depth 20/20); the current idle reading (0 slots, 0
+> queued) reflects a burst that drained between samples. The driver is a sudden burst from
+> 192.207.0.0/16 (registered to J. Craig Venter Institute) and 130.132.0.0/16 (Yale
+> University) ... concentrated on /taxonomy/ eq( requests ... this is client-driven, not a Solr
+> bottleneck.
+
+Yale's own burst (261 in one second, same pattern, a minute earlier) is in the evidence too.
+Two institutions producing the same burst within a minute points to a website page that
+fires one taxonomy lookup per taxon name in parallel. The fix belongs on the website (batch
+the lookups); a deeper `interactiveMaxQueue` would also absorb bursts of cheap requests like
+these.
+
 ## Who owns the networks (`whois`)
 
 For the notable networks in an overload (at least 5% of traffic, or 3x growth), the monitor

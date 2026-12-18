@@ -192,6 +192,71 @@ describe('api-monitor: event-vs-baseline evidence', function () {
   })
 })
 
+describe('api-monitor: sub-minute bursts', function () {
+  // Shaped like 2026-12-18 19:45:27: one browser fires ~280 taxonomy lookups in one second;
+  // two workers fill (20 running + 20 queued) and the overflow is rejected. The once-a-minute
+  // gauges never see it.
+  const B = T0 + 65 * 60000 + 27000
+  function workerText (w) {
+    const out = []
+    for (let m = 0; m < 70; m++) out.push(line(T0 + m * 60000 + 5000 + w, `10.9.${w}.1`, '/genome/?eq(genome_id,1)', 200, 50, 40))
+    if (w < 2) {
+      for (let k = 0; k < 139; k++) out.push(line(B + k * 3, '192.207.40.1', '/taxonomy/?eq(taxon_name,%22X%22)', k < 119 ? 304 : (k < 124 ? 200 : 429), 68, 66))
+      for (let k = 0; k < 15 + w * 7; k++) out.push(`[${iso(B + 500 + k)}] [Admission] rejected category=interactive reason=queue_full pool=interactive waited=0ms active=20/20 depth=20/20 rid=x`)
+    }
+    return out.join('\n')
+  }
+  const ev = M.buildEvidence([{ name: 'p3-api-web', accessLog: 'x' }], EV, BASE, 1e9, () => [0, 1, 2].map(workerText))
+  const w = ev.instances['p3-api-web']
+
+  it('finds the peak second, who sent it and what it was', function () {
+    assert.deepInclude(w.event.burst.peakSecond, { at: '2026-12-18T16:05:27Z', requests: 278, topNetwork: '192.207.0.0/16', topNetworkRequests: 278, topRequestType: '/taxonomy/ eq(' })
+    assert.equal(w.event.burst.peakSecond.status['304'], 238)
+  })
+
+  it('groups rejections by second with each worker\'s state', function () {
+    assert.deepEqual(w.event.burst.rejectionBursts[0], {
+      at: '2026-12-18T16:05:27Z',
+      rejected: 37,
+      reasons: { 'interactive:queue_full': 37 },
+      workersRejecting: 2,
+      workersFull: 2,
+      exampleWorkerState: 'active=20/20 depth=20/20'
+    })
+    assert.equal(w.event.burst.rejectionsInTop3SecondsPct, 100)
+  })
+
+  it('shows the per-network burst that a per-minute average hides', function () {
+    const n = w.networks.find((x) => x.network === '192.207.0.0/16')
+    assert.equal(n.peakRequestsInOneSecond, 278)
+    assert.equal(n.eventReqPerMin, 27.8, 'the 10-minute average a reader would otherwise see')
+  })
+
+  it('prints the burst in the digest', function () {
+    const b = M.evidenceBrief('p3-api-web', w, ev)
+    assert.include(b, 'burst: 100% of rejections in 3 seconds; 37 at 16:05:27Z with 2 worker(s) full; peak 278 req in 1 s at 16:05:27Z (278 from 192.207.0.0/16, /taxonomy/ eq()')
+  })
+
+  it('tells the model that gauges are snapshots and averages hide bursts', function () {
+    assert.include(M.SYSTEM_PROMPT, 'single readings taken once a minute')
+    assert.include(M.SYSTEM_PROMPT, 'never describe such a pool as\nidle or empty')
+    assert.include(M.SYSTEM_PROMPT, 'describe the burst, not the averages')
+  })
+
+  it('leaves monitoring requests out of the evidence', function () {
+    const t = T0 + 65 * 60000
+    const txt = [line(t, '127.0.0.1', '/stats', 200, 1, null), line(t, '::1', '/health', 200, 1, null), line(t, '127.0.0.1', '/version', 200, 1, null), line(t, '127.0.0.1', '/statsx', 200, 1, null)].join('\n')
+    const recs = M.parseLogRecords([txt], T0, T0 + 70 * 60000)
+    assert.deepEqual(recs.map((r) => r.shape), ['/statsx'])
+  })
+
+  it('reports sustained shedding as not bursty', function () {
+    const rej = []
+    for (let k = 0; k < 60; k++) rej.push({ t: T0 + k * 10000, worker: 0, rejected: 'interactive:wait_timeout', full: false })
+    assert.isBelow(M.burstEvidence([], rej).rejectionsInTop3SecondsPct, 10)
+  })
+})
+
 describe('api-monitor: network ownership', function () {
   // Shapes of real answers, 2026-12-18.
   const RDAP_ANTHROPIC = { name: 'AP-2440', startAddress: '160.79.104.0', endAddress: '160.79.111.255', entities: [{ roles: ['registrant'], vcardArray: ['vcard', [['version', {}, 'text', '4.0'], ['fn', {}, 'text', 'Anthropic, PBC']]] }] }

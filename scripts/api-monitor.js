@@ -284,7 +284,7 @@ function instanceEvents (prev, cur, pollSeconds = 60) {
 // ---------------------------------------------------------------- access logs
 
 const ACCESS_RE = /\[(\d{4}-\d\d-\d\dT[\d:.]+Z)\] (\S+) (GET|POST|HEAD|PUT|DELETE|OPTIONS) (\S+) (\d{3}) ([\d.]+) (?:\[QUERY (\S+)\] )?/
-const REJECT_RE = /\[(\d{4}-\d\d-\d\dT[\d:.]+Z)\] \[Admission\] rejected category=(\w+) reason=(\w+)/
+const REJECT_RE = /\[(\d{4}-\d\d-\d\dT[\d:.]+Z)\] \[Admission\] rejected category=(\w+) reason=(\w+)(?:.*? active=(\d+)\/(\d+) depth=(\d+)\/(\d+))?/
 
 /** Reduce an address to its network: IPv4 /16, IPv6 /32. Never returns a full address. */
 function networkOf (addr) {
@@ -346,24 +346,89 @@ function expandGlob (pattern) {
  */
 function parseLogRecords (texts, fromMs, toMs) {
   const recs = []
-  for (const text of texts) {
+  texts.forEach((text, worker) => { //   one text per log file, i.e. per pm2 worker
     for (const line of text.split('\n')) {
       if (line.indexOf('[20') < 0) continue
       const rj = REJECT_RE.exec(line)
       if (rj) {
         const t = Date.parse(rj[1])
-        if (t >= fromMs && t < toMs) recs.push({ t, rejected: `${rj[2]}:${rj[3]}` })
+        if (t >= fromMs && t < toMs) {
+          recs.push({
+            t,
+            worker,
+            rejected: `${rj[2]}:${rj[3]}`,
+            // Worker state at the moment of rejection: full means every slot and queue place taken.
+            full: rj[4] !== undefined && rj[4] === rj[5] && rj[6] === rj[7],
+            state: rj[4] !== undefined ? `active=${rj[4]}/${rj[5]} depth=${rj[6]}/${rj[7]}` : null
+          })
+        }
         continue
       }
       const m = ACCESS_RE.exec(line)
-      if (!m) continue
+      if (!m || MONITORING_PATH.test(m[4])) continue
       const t = Date.parse(m[1])
       if (!(t >= fromMs && t < toMs)) continue
       const q = m[7] && /^\d/.test(m[7]) ? Number(m[7]) : null
-      recs.push({ t, addr: m[2], net: networkOf(m[2]), status: m[5], ms: Number(m[6]), q, shape: requestShape(m[4]) })
+      recs.push({ t, worker, addr: m[2], net: networkOf(m[2]), status: m[5], ms: Number(m[6]), q, shape: requestShape(m[4]) })
     }
-  }
+  })
   return recs
+}
+
+// Monitoring traffic (this script, admission-ganglia, health checks): not client load.
+const MONITORING_PATH = /^\/(stats|health|version)\/?(\?|$)/
+
+const topKey = (o) => Object.entries(o).sort((a, b) => b[1] - a[1]).map(([k]) => k)[0] || null
+const isoSecond = (ms) => new Date(Math.floor(ms / 1000) * 1000).toISOString().replace('.000Z', 'Z')
+
+/**
+ * Sub-minute structure of a window. Gauges are sampled once a minute, so a burst that fills
+ * a worker and drains in seconds is invisible in them; the logs show it. Pure.
+ */
+function burstEvidence (req, rej) {
+  const bySec = {}
+  for (const r of req) {
+    const k = Math.floor(r.t / 1000)
+    const b = bySec[k] || (bySec[k] = { n: 0, nets: {}, shapes: {}, status: {} })
+    b.n++
+    b.nets[r.net] = (b.nets[r.net] || 0) + 1
+    b.shapes[r.shape] = (b.shapes[r.shape] || 0) + 1
+    b.status[r.status] = (b.status[r.status] || 0) + 1
+  }
+  const peak = Object.entries(bySec).sort((a, b) => b[1].n - a[1].n)[0]
+  const rejBySec = {}
+  for (const r of rej) {
+    const k = Math.floor(r.t / 1000)
+    const b = rejBySec[k] || (rejBySec[k] = { n: 0, reasons: {}, workers: new Set(), fullWorkers: new Set(), state: null })
+    b.n++
+    b.reasons[r.rejected] = (b.reasons[r.rejected] || 0) + 1
+    b.workers.add(r.worker)
+    if (r.full) b.fullWorkers.add(r.worker)
+    if (r.state) b.state = r.state
+  }
+  const rejSecs = Object.entries(rejBySec).sort((a, b) => b[1].n - a[1].n)
+  const top3 = rejSecs.slice(0, 3).reduce((a, [, b]) => a + b.n, 0)
+  return {
+    peakSecond: peak ? {
+      at: isoSecond(Number(peak[0]) * 1000),
+      requests: peak[1].n,
+      topNetwork: topKey(peak[1].nets),
+      topNetworkRequests: peak[1].nets[topKey(peak[1].nets)],
+      topRequestType: topKey(peak[1].shapes),
+      status: peak[1].status
+    } : null,
+    rejectionBursts: rejSecs.slice(0, 3).map(([k, b]) => ({
+      at: isoSecond(Number(k) * 1000),
+      rejected: b.n,
+      reasons: b.reasons,
+      workersRejecting: b.workers.size,
+      workersFull: b.fullWorkers.size,
+      exampleWorkerState: b.state
+    })),
+    // Share of the window's rejections that fell in its three busiest seconds: near 100 means
+    // bursts, low means sustained shedding.
+    rejectionsInTop3SecondsPct: rej.length ? Math.round(100 * top3 / rej.length) : null
+  }
 }
 
 function pct (xs, p) {
@@ -380,8 +445,10 @@ function summariseWindow (recs, fromMs, toMs) {
   const ok = req.filter((r) => r.status === '200' && r.q !== null)
   const nets = {}
   for (const r of req) {
-    const n = nets[r.net] || (nets[r.net] = { count: 0, addrs: new Set(), shapes: {}, subnets: {} })
+    const n = nets[r.net] || (nets[r.net] = { count: 0, addrs: new Set(), shapes: {}, subnets: {}, secs: {} })
     n.count++
+    const sec = Math.floor(r.t / 1000)
+    n.secs[sec] = (n.secs[sec] || 0) + 1
     n.addrs.add(r.addr)
     const sub = subnetOf(r.addr)
     if (sub) n.subnets[sub] = (n.subnets[sub] || 0) + 1
@@ -389,7 +456,8 @@ function summariseWindow (recs, fromMs, toMs) {
   }
   const shapes = {}
   for (const r of req) shapes[r.shape] = (shapes[r.shape] || 0) + 1
-  const rejected = w.filter((r) => r.rejected).length
+  const rej = w.filter((r) => r.rejected)
+  const rejected = rej.length
   return {
     minutes: round(minutes),
     reqPerMin: round(req.length / minutes),
@@ -401,6 +469,7 @@ function summariseWindow (recs, fromMs, toMs) {
     // Sum of query time per minute / 60 s = average number of queries in flight at Solr.
     solrConcurrency: round(ok.reduce((a, r) => a + r.q, 0) / 60000 / minutes),
     distinctNetworks: Object.keys(nets).length,
+    burst: burstEvidence(req, rej),
     _nets: nets,
     _shapes: shapes,
     _total: req.length
@@ -437,6 +506,7 @@ function compareWindows (recs, ev, base) {
       baselineSharePct: share(b, n),
       distinctAddresses: x.addrs.size,
       reqPerAddress: round(x.count / x.addrs.size),
+      peakRequestsInOneSecond: Math.max(0, ...Object.values(x.secs)),
       // The network's busiest /24 (IPv4) or /48 (IPv6): what the registry lookup uses. A /16
       // can span several holders, and a subnet is never an individual client address.
       busiestSubnet: Object.entries(x.subnets).sort((p, q) => q[1] - p[1]).map(([k]) => k)[0] || null,
@@ -688,6 +758,12 @@ Facts about the system:
   when Solr is the bottleneck.
 - Instances: p3-api (public API), p3-api-web (the website's API), p3-api-internal (backend services),
   alpha (test). Names in the data are what to call them.
+Gauges versus rates: slotsInUse and queued are single readings taken once a minute. Rejections
+and other per-minute figures count everything in the minute. Rejections alongside a pool that
+looks idle mean a burst that filled and drained between readings; never describe such a pool as
+idle or empty without saying so. Pools are per worker: one worker can be full while the summed
+totals look low.
+
 Evidence, when present, compares an event window with a baseline window (the hour before) for
 every instance that has an access log:
 - event / baseline: reqPerMin, status429PerMin, queryMsP50/P90 (time from admission until the
@@ -704,6 +780,15 @@ every instance that has an access log:
   few requests each suggests a residential proxy service, but that is an inference: say
   "possibly". Registry facts themselves may be stated plainly ("registered to X, announced by Y").
 - requestTypes: path plus first query operator, with rates in both windows.
+- event.burst: peakSecond (the busiest single second: requests, top network, top request type,
+  statuses), rejectionBursts (the seconds with most rejections, how many workers were rejecting
+  and how many were completely full) and rejectionsInTop3SecondsPct (near 100 = rejections came
+  in bursts; low = sustained). networks[].peakRequestsInOneSecond shows bursty clients. Per-minute
+  averages hide bursts: a client averaging 28/min may have sent 278 in one second. When rejections
+  are bursty, describe the burst, not the averages.
+- HTTP 304 answers a conditional request: the client is revalidating cached copies, typically a
+  browser loading a page. Many 304s from one address in one second suggests a page firing many
+  parallel requests; that is an inference, say "likely".
 - solrLoadByInstance: which instance is putting the most concurrent load on Solr, now and before.
 How to reason with it:
 - Compare event with baseline before concluding anything. A network is a cause only if its rate
@@ -962,6 +1047,13 @@ function evidenceBrief (name, c, all) {
     `evidence ${name}: ${e.reqPerMin} req/min (baseline ${b.reqPerMin}); query p50 ${ms(e.queryMsP50)} (baseline ${ms(b.queryMsP50)}); 429s ${e.status429PerMin}/min`,
     `  top networks: ${nets || '-'}`
   ]
+  const bu = e.burst
+  if (bu && bu.rejectionBursts.length && bu.rejectionsInTop3SecondsPct >= 50) {
+    const r0 = bu.rejectionBursts[0]
+    const p = bu.peakSecond
+    lines.push(`  burst: ${bu.rejectionsInTop3SecondsPct}% of rejections in 3 seconds; ${r0.rejected} at ${r0.at.slice(11, 19)}Z with ${r0.workersFull} worker(s) full` +
+      (p ? `; peak ${p.requests} req in 1 s at ${p.at.slice(11, 19)}Z (${p.topNetworkRequests} from ${p.topNetwork}, ${p.topRequestType})` : ''))
+  }
   const solr = (all.solrLoadByInstance || []).map((x) => `${x.instance} ${x.eventSolrConcurrency} (was ${x.baselineSolrConcurrency})`).join(', ')
   if (solr) lines.push(`  Solr queries in flight by instance: ${solr}`)
   return lines.join('\n')
@@ -1035,6 +1127,7 @@ module.exports = {
   summariseWindow,
   compareWindows,
   buildEvidence,
+  burstEvidence,
   evidenceBrief,
   subnetOf,
   parseRdap,
